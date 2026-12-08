@@ -1,43 +1,83 @@
-"""Bounded lookup cache (initial implementation).
+"""Bounded lookup cache: uniform quantization with mixed-radix packing.
 
-Only the first few table entries are held; later entries fall back to zero.
-Small tables are answered exactly.
+Every table entry is quantized onto one of ``_LEVELS`` evenly spaced grid
+points over ``[0, 1]``.  The grid step is ``1 / (_LEVELS - 1)``, so the
+worst-case reconstruction error is half a step (about 0.0098, safely inside
+the 0.01 tolerance).  The whole table is packed as a single base-``_LEVELS``
+integer, which needs only ``log2(_LEVELS)`` bits per entry instead of a full
+byte, keeping a 256-entry table well under the 320-byte budget and leaving
+room for the table to grow.
+
+The serialized format is::
+
+    b"QZ" | big-endian uint16 entry count | packed base-52 digits
+
+Decoding uses the stored entry count, so leading zero digits (entries whose
+quantized code is 0) are restored correctly.
 """
 
 import struct
 
-_MAGIC = b"QT1"
-_CAPACITY = 24
+_MAGIC = b"QZ"
+# 52 codes 0..51, step = 1/51; rounding error <= 1/102 ~= 0.0098 < 0.01.
+_LEVELS = 52
+_MAX_COUNT = 0xFFFF
+
+
+def _pack(codes):
+    value = 0
+    for code in codes:
+        value = value * _LEVELS + code
+    if value == 0:
+        return b""
+    return value.to_bytes((value.bit_length() + 7) // 8, "big")
+
+
+def _unpack(payload, count):
+    value = int.from_bytes(payload, "big")
+    codes = [0] * count
+    for index in range(count - 1, -1, -1):
+        value, codes[index] = divmod(value, _LEVELS)
+    return codes
 
 
 def fit(samples):
-    codes = bytearray()
-    for value in samples[:_CAPACITY]:
-        quantized = int(round(float(value) * 255.0))
-        if quantized < 0:
-            quantized = 0
-        elif quantized > 255:
-            quantized = 255
-        codes.append(quantized)
-    return {"codes": bytes(codes)}
+    """Quantize every sample; the full table is retained, never truncated."""
+    codes = []
+    limit = _LEVELS - 1
+    for value in samples:
+        code = int(round(float(value) * limit))
+        if code < 0:
+            code = 0
+        elif code > limit:
+            code = limit
+        codes.append(code)
+    return {"codes": codes}
 
 
 def score(model, queries):
     codes = model["codes"]
+    count = len(codes)
+    step = _LEVELS - 1
     out = []
     for query in queries:
         index = int(query)
-        out.append(codes[index] / 255.0 if 0 <= index < len(codes) else 0.0)
+        if 0 <= index < count:
+            out.append(codes[index] / step)
+        else:
+            out.append(0.0)
     return out
 
 
 def serialize(model):
     codes = model["codes"]
-    return _MAGIC + struct.pack(">B", len(codes)) + codes
+    if len(codes) > _MAX_COUNT:
+        raise ValueError("table too large to serialize")
+    return _MAGIC + struct.pack(">H", len(codes)) + _pack(codes)
 
 
 def deserialize(data):
-    if data[:3] != _MAGIC:
+    if len(data) < 4 or data[:2] != _MAGIC:
         raise ValueError("unsupported lookup cache format")
-    count = data[3]
-    return {"codes": data[4:4 + count]}
+    count = struct.unpack(">H", data[2:4])[0]
+    return {"codes": _unpack(data[4:], count)}
